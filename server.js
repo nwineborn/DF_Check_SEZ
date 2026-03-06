@@ -103,6 +103,7 @@ let intervalRefs = {}; // { profileId: intervalId }
 let priceCache = {};   // { 'itemName_zone_profileId': price }
 let notifiedPriceCache = {}; // { 'itemName_zone_profileId': lastNotifiedPrice }
 let lastMessageId = {}; // { profileId: messageId }
+let lastBargainKeys = {}; // { profileId: string }
 
 async function sendDiscordEmbed(webhook, itemsFound, zones, roleId) {
     if (!webhook || itemsFound.length === 0) return null;
@@ -214,7 +215,8 @@ async function runCycle(profileId) {
         if (selectedZones.length === 0) selectedZones.push(TRADE_ZONES[0]);
 
         let updateTable = [];
-        let itemsToAlert = [];
+        let currentBargains = [];
+        let newHits = [];
 
         for (let zone of selectedZones) {
             console.log(`[Profile ${profileId}] Đang quét vùng: ${zone.name}...`);
@@ -224,25 +226,27 @@ async function runCycle(profileId) {
                 const result = await searchItem(item, zone.tradezone, profile.cookie);
 
                 let currentPrice = result ? result.price : (priceCache[cacheKey] || null);
-                let isAlert = false;
+                let hitResult = null;
 
                 if (result) {
                     priceCache[cacheKey] = result.price;
-
-                    // Logic V2.0: <= alert và chỉ báo khi giá đổi
                     const isBelowThreshold = result.price <= item.alert;
-                    const hasPriceChanged = notifiedPriceCache[cacheKey] !== result.price;
 
-                    isAlert = item.alertEnabled !== false && isBelowThreshold && hasPriceChanged;
-
-                    if (isAlert) {
-                        itemsToAlert.push({
+                    if (isBelowThreshold) {
+                        hitResult = {
                             ...result,
                             zone: zone.name,
                             alertPrice: item.alert
-                        });
-                        notifiedPriceCache[cacheKey] = result.price;
-                    } else if (!isBelowThreshold) {
+                        };
+                        currentBargains.push(hitResult);
+
+                        const hasPriceChanged = notifiedPriceCache[cacheKey] !== result.price;
+                        if (item.alertEnabled !== false && hasPriceChanged) {
+                            newHits.push(hitResult);
+                            notifiedPriceCache[cacheKey] = result.price;
+                        }
+                    } else {
+                        // Reset notification cache if price goes above alert
                         delete notifiedPriceCache[cacheKey];
                     }
 
@@ -254,24 +258,38 @@ async function runCycle(profileId) {
                 zoneData.items.push({
                     name: result ? result.name : item.searchTerm,
                     price: currentPrice,
-                    alert: isAlert
+                    alert: hitResult !== null
                 });
             }
             updateTable.push(zoneData);
         }
         latestPrices[profileId] = updateTable;
 
-        // Gửi Discord Alert
-        if (profile.discordEnabled && itemsToAlert.length > 0) {
-            if (lastMessageId[profileId]) {
-                await deleteDiscordMessage(profile.webhook, lastMessageId[profileId]);
+        // Xử lý thông báo Discord
+        const currentBargainKeys = currentBargains.map(b => `${b.name}_${b.zone}_${b.price}`).sort().join('|');
+        const contentChanged = currentBargainKeys !== (lastBargainKeys[profileId] || "");
+
+        if (profile.discordEnabled) {
+            if (newHits.length > 0 || contentChanged) {
+                // Có thay đổi (đồ mới, đổi giá, hoặc đồ cũ biến mất)
+                if (lastMessageId[profileId]) {
+                    await deleteDiscordMessage(profile.webhook, lastMessageId[profileId]);
+                }
+
+                if (currentBargains.length > 0) {
+                    const shouldTag = newHits.length > 0;
+                    lastMessageId[profileId] = await sendDiscordEmbed(
+                        profile.webhook,
+                        currentBargains,
+                        selectedZones,
+                        shouldTag ? profile.roleId : "" // Chỉ truyền RoleId nếu cần Tag
+                    );
+                    lastBargainKeys[profileId] = currentBargainKeys;
+                } else {
+                    lastMessageId[profileId] = null;
+                    lastBargainKeys[profileId] = "";
+                }
             }
-            lastMessageId[profileId] = await sendDiscordEmbed(
-                profile.webhook,
-                itemsToAlert,
-                selectedZones,
-                profile.roleId
-            );
         }
 
         console.log(`--- Quét xong [Profile ${profileId}] ---`);
